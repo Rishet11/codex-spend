@@ -17,6 +17,9 @@
   <a href="https://github.com/Rishet11/codex-spend" target="_blank">
     <img src="https://img.shields.io/github/stars/Rishet11/codex-spend.svg?style=flat-square" alt="GitHub stars" />
   </a>
+  <a href="https://github.com/Rishet11/codex-spend/actions/workflows/ci.yml" target="_blank">
+    <img src="https://github.com/Rishet11/codex-spend/actions/workflows/ci.yml/badge.svg" alt="CI status" />
+  </a>
 </p>
 
 **See where your OpenAI Codex tokens go. One command.**

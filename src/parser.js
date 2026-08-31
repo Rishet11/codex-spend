@@ -1127,4 +1127,12 @@ function generateInsights(sessions, allPrompts, totals) {
 
   return insights;
 }
-module.exports = { parseAllSessions };
+module.exports = {
+  parseAllSessions,
+  getPricing,
+  calculateCost,
+  cleanPrompt,
+  normalizeReasoningLevel,
+  resolveContextLimit,
+  wordCount,
+};

@@ -13,7 +13,9 @@
     "LICENSE"
   ],
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test",
+    "check": "node --check index.js && node --check src/parser.js && node --check src/server.js && npm test"
   },
   "keywords": [
     "openai",
