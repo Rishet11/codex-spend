@@ -26,6 +26,8 @@
 
 `codex-spend` is a local dashboard for analyzing OpenAI Codex CLI usage. It parses your local Codex session/state data and visualizes token usage, estimated cost, and actionable patterns to help reduce spend.
 
+![Example dashboard showing token usage, estimated cost, and cache hit rate](docs/preview_hero.png)
+
 ---
 
 ## ✨ Features
@@ -35,7 +37,7 @@
 - **📈 Usage Analytics:** Daily token usage charts, model breakdowns, cache hit rates, and token category splits.
 - **💡 Actionable Insights:** Detects "One-Word Reply" traps, "Tab Hoarder" habits, context window overflows, reasoning ROI, and more.
 - **📂 Project Breakdown:** See exactly which repositories or directories consume the most tokens.
-- **💰 Accurate Cost Estimates:** Includes prompt caching discounts and reasoning tokens. Covers all current Codex models.
+- **Cost estimates.** Includes prompt caching discounts and reasoning tokens for models in the pricing table.
 - **📋 Subscription Plan Mode:** If you pay a flat monthly fee instead of per-token, run with `--plan` to reframe costs as **API Equivalent Value** and see a rolling 5-hour and 7-day usage estimate.
 
 ## 🚀 Quick Start
@@ -91,7 +93,7 @@ When you run `codex-spend`, the tool:
 
 ## 💰 Model Pricing Coverage
 
-The dashboard uses official OpenAI API per-token pricing (verified July 2026):
+The dashboard uses the rates bundled with the CLI.
 
 | Model | Input / 1M | Cached Input / 1M | Output / 1M |
 | :--- | :--- | :--- | :--- |
@@ -104,7 +106,7 @@ The dashboard uses official OpenAI API per-token pricing (verified July 2026):
 | `gpt-5.4-mini` | $0.75 | $0.075 | $4.50 |
 | `gpt-5.1-codex-mini` | $0.25 | $0.025 | $2.00 |
 
-If a model is unknown, the dashboard warns that total cost may be underestimated.
+The CLI and dashboard list any models with missing pricing. Cost totals that include those models show as unknown. Token counts still include all models.
 
 ## 🔐 Privacy
 
