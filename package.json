@@ -10,6 +10,7 @@
     "index.js",
     "src/",
     "README.md",
+    "docs/preview_hero.png",
     "LICENSE"
   ],
   "scripts": {

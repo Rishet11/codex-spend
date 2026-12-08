@@ -18,8 +18,7 @@ const MODEL_PRICING = {
   'gpt-5.1-codex-mini': { input: 0.25 / 1e6, cacheRead: 0.025 / 1e6, output: 2.00 / 1e6, reasoningResult: 2.00 / 1e6 },
 };
 
-// Fallback pricing for unknown codex models. Indicates pricing is unavailable.
-const DEFAULT_PRICING = { input: 0, cacheRead: 0, output: 0, reasoningResult: 0, unknown: true };
+const UNKNOWN_PRICING = { unknown: true };
 const DEFAULT_CONTEXT_LIMITS = {
   'gpt-5.5': 1050000,
   'gpt-5.4': 128000,
@@ -33,20 +32,14 @@ const DEFAULT_CONTEXT_LIMITS = {
 
 let cachedContextLimits = null;
 
+function normalizeModelSlug(model) {
+  return model.toLowerCase().replace(/^openai\//, '').replace(/-\d{4}-\d{2}-\d{2}$/, '');
+}
+
 function getPricing(model) {
-  if (!model) return DEFAULT_PRICING;
-  const m = model.toLowerCase();
-  
-  if (m.includes('5.5')) return MODEL_PRICING['gpt-5.5'];
-  if (m.includes('5.4-mini') || (m.includes('5.4') && m.includes('mini'))) return MODEL_PRICING['gpt-5.4-mini'];
-  if (m.includes('5.4')) return MODEL_PRICING['gpt-5.4'];
-  if (m.includes('5.3')) return MODEL_PRICING['gpt-5.3-codex'];
-  if (m.includes('codex-mini')) return MODEL_PRICING['gpt-5.1-codex-mini'];
-  if (m.includes('codex-max')) return MODEL_PRICING['gpt-5.1-codex-max'];
-  if (m.includes('5.2-codex')) return MODEL_PRICING['gpt-5.2-codex'];
-  if (m.includes('5.2')) return MODEL_PRICING['gpt-5.2'];
-  
-  return DEFAULT_PRICING;
+  if (!model) return UNKNOWN_PRICING;
+  const slug = normalizeModelSlug(model);
+  return Object.hasOwn(MODEL_PRICING, slug) ? MODEL_PRICING[slug] : UNKNOWN_PRICING;
 }
 
 function getCodexDir() {
@@ -215,7 +208,9 @@ async function parseSessionStream(filePath) {
   let currentReasoningOutput = 0;
 
   let currentModel = null;
+  let lastUsageModel = null;
   let currentReasoningLevel = null;
+  const usageByModel = new Map();
 
   let lastSeenInput = 0;
   let lastSeenOutput = 0;
@@ -223,6 +218,31 @@ async function parseSessionStream(filePath) {
   // Metadata extracted from session_meta and first user message
   let sessionCwd = null;
   let firstUserPrompt = null;
+
+  function flushPrompt() {
+    if (pendingPrompt === null) return;
+    const diffInput = currentTotalInput - baselineTotalInput;
+    const diffOutput = currentTotalOutput - baselineTotalOutput;
+    if (!(diffInput > 0 || diffOutput > 0)) return;
+
+    const diffReasoning = currentReasoningOutput - baselineReasoningOutput;
+    queries.push({
+      userPrompt: pendingPrompt,
+      model: lastUsageModel,
+      reasoningLevel: currentReasoningLevel,
+      inputTokens: diffInput,
+      outputTokens: Math.max(0, diffOutput - diffReasoning),
+      cachedTokens: currentTotalCached - baselineTotalCached,
+      reasoningTokens: diffReasoning,
+      totalTokens: diffInput + diffOutput,
+      requestInputTokens: maxRequestInputForPrompt,
+      continuations: Math.max(0, continuations - 1),
+      usageByModel: Array.from(usageByModel.values(), usage => ({
+        ...usage,
+        outputTokens: Math.max(0, usage.totalTokens - usage.inputTokens - usage.reasoningTokens),
+      })),
+    });
+  }
 
   for await (const line of rl) {
     if (!line.trim()) continue;
@@ -253,6 +273,22 @@ async function parseSessionStream(filePath) {
 
     if (row.type === "event_msg" && row.payload?.type === "token_count" && row.payload?.info?.total_token_usage) {
       const u = row.payload.info.total_token_usage;
+      const diffInput = (u.input_tokens || 0) - currentTotalInput;
+      const diffOutput = (u.output_tokens || 0) - currentTotalOutput;
+      const diffCached = (u.cached_input_tokens || 0) - currentTotalCached;
+      const diffReasoning = (u.reasoning_output_tokens || 0) - currentReasoningOutput;
+      // A new turn context can appear before any additional usage is recorded.
+      if (diffInput || diffOutput) lastUsageModel = currentModel;
+      if (pendingPrompt !== null && (diffInput || diffOutput || diffCached || diffReasoning)) {
+        const usage = usageByModel.get(lastUsageModel) || {
+          model: lastUsageModel, inputTokens: 0, cachedTokens: 0, reasoningTokens: 0, totalTokens: 0,
+        };
+        usage.inputTokens += diffInput;
+        usage.cachedTokens += diffCached;
+        usage.reasoningTokens += diffReasoning;
+        usage.totalTokens += diffInput + diffOutput;
+        usageByModel.set(lastUsageModel, usage);
+      }
       currentTotalInput = u.input_tokens || 0;
       currentTotalOutput = u.output_tokens || 0;
       currentTotalCached = u.cached_input_tokens || 0;
@@ -260,27 +296,8 @@ async function parseSessionStream(filePath) {
     }
 
     if (row.type === "response_item" && row.payload?.type === "message" && row.payload?.role === "user") {
-      if (pendingPrompt !== null) {
-        const diffInput = currentTotalInput - baselineTotalInput;
-        const diffOutput = currentTotalOutput - baselineTotalOutput;
-        const diffCached = currentTotalCached - baselineTotalCached;
-        const diffReasoning = currentReasoningOutput - baselineReasoningOutput;
-
-        if (diffInput > 0 || diffOutput > 0) {
-          queries.push({
-            userPrompt: pendingPrompt,
-            model: currentModel,
-            reasoningLevel: currentReasoningLevel,
-            inputTokens: diffInput,
-            outputTokens: Math.max(0, diffOutput - diffReasoning), // don't double count
-            cachedTokens: diffCached,
-            reasoningTokens: diffReasoning,
-            totalTokens: diffInput + diffOutput,
-            requestInputTokens: maxRequestInputForPrompt,
-            continuations: Math.max(0, continuations - 1)
-          });
-        }
-      }
+      flushPrompt();
+      usageByModel.clear();
 
       const texts = (row.payload.content || []).filter(c => c.type === 'input_text' || c.type === 'text');
       const rawPrompt = texts.length > 0 ? texts.map(c => c.text).join('\n') : "";
@@ -319,36 +336,31 @@ async function parseSessionStream(filePath) {
     }
   }
 
-  if (pendingPrompt !== null) {
-    const diffInput = currentTotalInput - baselineTotalInput;
-    const diffOutput = currentTotalOutput - baselineTotalOutput;
-    const diffCached = currentTotalCached - baselineTotalCached;
-    const diffReasoning = currentReasoningOutput - baselineReasoningOutput;
-
-    if (diffInput > 0 || diffOutput > 0) {
-      queries.push({
-        userPrompt: pendingPrompt,
-        model: currentModel,
-        reasoningLevel: currentReasoningLevel,
-        inputTokens: diffInput,
-        outputTokens: Math.max(0, diffOutput - diffReasoning), // don't double count
-        cachedTokens: diffCached,
-        reasoningTokens: diffReasoning,
-        totalTokens: diffInput + diffOutput,
-        requestInputTokens: maxRequestInputForPrompt,
-        continuations: Math.max(0, continuations - 1)
-      });
-    }
-  }
+  flushPrompt();
 
   return { queries, sessionCwd, firstUserPrompt };
 }
 
 function calculateCost(model, inputTokens, cachedTokens, outputTokens, reasoningTokens) {
   const pricing = getPricing(model);
-  if (pricing.unknown) return 0;
+  if (pricing.unknown) return null;
   const uncached = Math.max(0, inputTokens - cachedTokens);
   return (uncached * pricing.input) + (cachedTokens * pricing.cacheRead) + (outputTokens * pricing.output) + ((reasoningTokens || 0) * pricing.reasoningResult);
+}
+
+function addCosts(total, cost) {
+  return total === null || cost === null ? null : total + cost;
+}
+
+function sumCosts(items, getCost = item => item.cost) {
+  return items.reduce((sum, item) => addCosts(sum, getCost(item)), 0);
+}
+
+function calculateInputCost(query) {
+  return sumCosts(query.usageByModel, usage => {
+    if (!usage.inputTokens && !usage.cachedTokens) return 0;
+    return calculateCost(usage.model, usage.inputTokens, usage.cachedTokens, 0, 0);
+  });
 }
 
 function getSessionsFromDirectory() {
@@ -415,7 +427,7 @@ async function parseAllSessions(options = {}) {
   const sessions = [];
   
   const dailyMap = {};
-  const modelMap = {};
+  const modelMap = Object.create(null);
   const allPrompts = [];
 
   const validThreads = threads.filter(t => t.rollout_path && fs.existsSync(t.rollout_path));
@@ -446,7 +458,7 @@ async function parseAllSessions(options = {}) {
     // Label sessions by majority model usage for display.
     let model = t.model_provider || "unknown";
     if (queries.length > 0) {
-      const modelCounts = {};
+      const modelCounts = Object.create(null);
       for (const q of queries) {
         if (!q.model) continue;
         modelCounts[q.model] = (modelCounts[q.model] || 0) + 1;
@@ -479,10 +491,14 @@ async function parseAllSessions(options = {}) {
       }
     }
     const totalTokens = totalInput + totalOutput + totalReasoning;
-    const sessionCost = queries.reduce((sum, q) => {
-      const pricedModel = q.model || model;
-      return sum + calculateCost(pricedModel, q.inputTokens || 0, q.cachedTokens || 0, q.outputTokens || 0, q.reasoningTokens || 0);
-    }, 0);
+    for (const q of queries) {
+      for (const usage of q.usageByModel) {
+        usage.model ||= q.usageByModel.length === 1 ? model : 'unknown';
+        usage.cost = calculateCost(usage.model, usage.inputTokens, usage.cachedTokens, usage.outputTokens, usage.reasoningTokens);
+      }
+      q.cost = sumCosts(q.usageByModel);
+    }
+    const sessionCost = sumCosts(queries);
 
     sessions.push({
       sessionId: t.id,
@@ -513,29 +529,26 @@ async function parseAllSessions(options = {}) {
     dailyMap[date].cacheReadTokens += totalCacheRead;
     dailyMap[date].reasoningTokens += totalReasoning;
     dailyMap[date].totalTokens += totalTokens;
-    dailyMap[date].cost += sessionCost;
+    dailyMap[date].cost = addCosts(dailyMap[date].cost, sessionCost);
     dailyMap[date].sessions += 1;
     dailyMap[date].queries += queries.length;
 
-    // Process Model Stats and Top Prompts per-query accurately
+    // Process model usage and keep one leaderboard entry per prompt.
     for (const q of queries) {
-        const qModel = q.model || model; // fall back to session model
-        if (!modelMap[qModel]) {
-            modelMap[qModel] = { model: qModel, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0, totalTokens: 0, cost: 0, queryCount: 0, unknownPricing: false };
+        for (const usage of q.usageByModel) {
+            const m = modelMap[usage.model] ??= {
+                model: usage.model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0,
+                totalTokens: 0, cost: 0, queryCount: 0, unknownPricing: false,
+            };
+            m.inputTokens += usage.inputTokens;
+            m.outputTokens += usage.outputTokens;
+            m.cacheReadTokens += usage.cachedTokens;
+            m.reasoningTokens += usage.reasoningTokens;
+            m.totalTokens += usage.totalTokens;
+            m.cost = addCosts(m.cost, usage.cost);
+            m.unknownPricing = m.cost === null;
+            m.queryCount += 1;
         }
-        
-        const qPricing = getPricing(qModel);
-        if (qPricing.unknown) modelMap[qModel].unknownPricing = true;
-        const qUncached = Math.max(0, q.inputTokens - q.cachedTokens);
-        const qCost = qPricing.unknown ? 0 : (qUncached * qPricing.input) + (q.cachedTokens * qPricing.cacheRead) + (q.outputTokens * qPricing.output) + ((q.reasoningTokens || 0) * qPricing.reasoningResult);
-        
-        modelMap[qModel].inputTokens += q.inputTokens;
-        modelMap[qModel].outputTokens += q.outputTokens;
-        modelMap[qModel].cacheReadTokens += q.cachedTokens;
-        modelMap[qModel].reasoningTokens += (q.reasoningTokens || 0);
-        modelMap[qModel].totalTokens += q.totalTokens;
-        modelMap[qModel].cost += qCost;
-        modelMap[qModel].queryCount += 1;
 
         if (q.totalTokens > 0) {
             allPrompts.push({
@@ -545,10 +558,10 @@ async function parseAllSessions(options = {}) {
                 cacheReadTokens: q.cachedTokens,
                 reasoningTokens: q.reasoningTokens || 0,
                 totalTokens: q.totalTokens,
-                cost: qCost,
+                cost: q.cost,
                 date: date,
                 sessionId: t.id,
-                model: qModel,
+                model: q.usageByModel.length > 1 ? 'Mixed models' : q.model || model,
             });
         }
     }
@@ -567,7 +580,7 @@ async function parseAllSessions(options = {}) {
   allPrompts.sort((a, b) => b.totalTokens - a.totalTokens);
   const topPrompts = allPrompts.slice(0, 20);
   const topPromptsByTokens = [...allPrompts].sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 20);
-  const topPromptsByCost = [...allPrompts].sort((a, b) => b.cost - a.cost).slice(0, 20);
+  const topPromptsByCost = allPrompts.filter(p => p.cost !== null).sort((a, b) => b.cost - a.cost).slice(0, 20);
 
   // Build per-project aggregation
   const projectMap = {};
@@ -578,7 +591,7 @@ async function parseAllSessions(options = {}) {
         project: proj,
         inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: 0,
         sessionCount: 0, queryCount: 0,
-        modelMap: {},
+        modelMap: Object.create(null),
         allPrompts: [],
       };
     }
@@ -586,24 +599,26 @@ async function parseAllSessions(options = {}) {
     p.inputTokens += session.inputTokens;
     p.outputTokens += session.outputTokens;
     p.totalTokens += session.totalTokens;
-    p.cost += session.cost;
+    p.cost = addCosts(p.cost, session.cost);
     p.sessionCount += 1;
     p.queryCount += session.queryCount;
 
     for (const q of session.queries) {
-      if (q.model === '<synthetic>' || q.model === 'unknown') continue;
-      if (!p.modelMap[q.model]) {
-        p.modelMap[q.model] = { model: q.model, inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: 0, queryCount: 0 };
+      for (const usage of q.usageByModel) {
+        if (usage.model === '<synthetic>' || usage.model === 'unknown') continue;
+        const m = p.modelMap[usage.model] ??= {
+          model: usage.model, inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: 0, queryCount: 0,
+        };
+        m.inputTokens += usage.inputTokens;
+        m.outputTokens += usage.outputTokens;
+        m.totalTokens += usage.totalTokens;
+        m.cost = addCosts(m.cost, usage.cost);
+        m.queryCount += 1;
       }
-      const m = p.modelMap[q.model];
-      m.inputTokens += q.inputTokens;
-      m.outputTokens += q.outputTokens;
-      m.totalTokens += q.totalTokens;
-      m.queryCount += 1;
     }
 
     let curPrompt = null, curInput = 0, curOutput = 0, curReasoning = 0, curConts = 0;
-    let curModels = {};
+    let curModels = Object.create(null);
     const flushProjectPrompt = () => {
       if (curPrompt && (curInput + curOutput + curReasoning) > 0) {
         const topModel = Object.entries(curModels).sort((a, b) => b[1] - a[1])[0]?.[0] || session.model;
@@ -624,7 +639,7 @@ async function parseAllSessions(options = {}) {
         flushProjectPrompt();
         curPrompt = q.userPrompt;
         curInput = 0; curOutput = 0; curReasoning = 0; curConts = 0;
-        curModels = {};
+        curModels = Object.create(null);
       } else if (!q.userPrompt) {
         curConts++;
       }
@@ -663,8 +678,9 @@ async function parseAllSessions(options = {}) {
   };
   
   const totalUncachedInput = Math.max(0, totals.totalInputTokens - totals.totalCacheReadTokens);
-  totals.totalCost = sessions.reduce((sum, s) => sum + s.cost, 0);
-  totals.hasUnknownPricing = sessions.some(s => (s.queries || []).some(q => getPricing(q.model || s.model).unknown));
+  totals.totalCost = sumCosts(sessions);
+  totals.unpricedModels = modelBreakdown.filter(m => m.unknownPricing).map(m => m.model).sort();
+  totals.hasUnknownPricing = totals.unpricedModels.length > 0;
   totals.cacheHitRate = totals.totalInputTokens > 0 ? (totals.totalCacheReadTokens / totals.totalInputTokens) : 0;
   
   if (totals.dateRange && totals.dateRange.from && totals.dateRange.to) {
@@ -681,23 +697,25 @@ async function parseAllSessions(options = {}) {
       startOfCurrentMonth.setHours(0,0,0,0);
       
       const thisMonthSessions = sessions.filter(s => s.createdAt && new Date(s.createdAt) >= startOfCurrentMonth);
-      totals.costThisMonth = thisMonthSessions.reduce((sum, s) => sum + s.cost, 0);
+      totals.costThisMonth = sumCosts(thisMonthSessions);
       
       const maxDaysInMonth = new Date(startOfCurrentMonth.getFullYear(), startOfCurrentMonth.getMonth() + 1, 0).getDate();
       const currentDayOfMonth = Math.max(1, refDate.getDate());
-      totals.projectedMonthlyCost = (totals.costThisMonth / currentDayOfMonth) * maxDaysInMonth;
+      totals.projectedMonthlyCost = totals.costThisMonth === null ? null : (totals.costThisMonth / currentDayOfMonth) * maxDaysInMonth;
 
       // Calculate Week-over-week cost
       const weekMs = 7 * 24 * 60 * 60 * 1000;
       const lastWeekStart = maxTime - weekMs;
       const prevWeekStart = lastWeekStart - weekMs;
 
-      const lastWeekCost = sessions.filter(s => s.createdAt > lastWeekStart).reduce((sum, s) => sum + s.cost, 0);
-      const prevWeekCost = sessions.filter(s => {
+      const lastWeekCost = sumCosts(sessions.filter(s => s.createdAt > lastWeekStart));
+      const prevWeekCost = sumCosts(sessions.filter(s => {
         return s.createdAt > prevWeekStart && s.createdAt <= lastWeekStart;
-      }).reduce((sum, s) => sum + s.cost, 0);
+      }));
 
-      if (prevWeekCost > 0) {
+      if (prevWeekCost === null || lastWeekCost === null) {
+        totals.weekOverWeek = 'Unknown';
+      } else if (prevWeekCost > 0) {
         const growth = ((lastWeekCost - prevWeekCost) / prevWeekCost) * 100;
         totals.weekOverWeek = (growth > 0 ? '+' : '') + growth.toFixed(0) + '%';
       } else if (lastWeekCost > 0) {
@@ -740,13 +758,11 @@ async function parseAllSessions(options = {}) {
   totals.estimatedMessagesLast7Days = Math.round(totals.tokensLast7Days / totals.avgTokensPerQuery);
 
   // Expose cache savings estimation for the UI
-  totals.cacheSavings = sessions.reduce((sum, s) => {
-    return sum + (s.queries || []).reduce((qSum, q) => {
-      const p = getPricing(q.model || s.model);
-      if (p.unknown) return qSum;
-      return qSum + (q.cachedTokens || 0) * Math.max(0, p.input - p.cacheRead);
-    }, 0);
-  }, 0);
+  totals.cacheSavings = sumCosts(modelBreakdown, m => {
+    if (!m.cacheReadTokens) return 0;
+    const p = getPricing(m.model);
+    return p.unknown ? null : m.cacheReadTokens * Math.max(0, p.input - p.cacheRead);
+  });
 
   const insights = generateInsights(sessions, allPrompts, totals);
 
@@ -793,12 +809,13 @@ function generateInsights(sessions, allPrompts, totals) {
     return m;
   }
 
-  function validateInsightCost(insightId, value) {
+  function formatInsightCost(insightId, value, prefix = '$') {
+    if (value === null) return 'Unknown';
     if (!Number.isFinite(value)) {
       console.warn(`[codex-spend] Suppressing insight "${insightId}" due to invalid cost value: ${value}`);
       return null;
     }
-    return value;
+    return `${prefix}${value.toFixed(2)}`;
   }
 
   // 1. Long conversations getting more expensive over time
@@ -814,14 +831,17 @@ function generateInsights(sessions, allPrompts, totals) {
       const avgGrowth = (growthData.reduce((s, g) => s + g.ratio, 0) / growthData.length).toFixed(1);
       const worstSession = growthData.sort((a, b) => b.ratio - a.ratio)[0];
       
-      const first5Cost = worstSession.session.queries.slice(0, 5).reduce((sum, q) => sum + calculateCost(q.model, q.inputTokens, q.cachedTokens, q.outputTokens, q.reasoningTokens), 0) / Math.min(5, worstSession.session.queries.length);
-      const last5Cost = worstSession.session.queries.slice(-5).reduce((sum, q) => sum + calculateCost(q.model, q.inputTokens, q.cachedTokens, q.outputTokens, q.reasoningTokens), 0) / Math.min(5, worstSession.session.queries.length);
+      const first5Cost = sumCosts(worstSession.session.queries.slice(0, 5));
+      const last5Cost = sumCosts(worstSession.session.queries.slice(-5));
+      const costGrowth = first5Cost === null || last5Cost === null
+        ? 'cost unknown'
+        : `$${(first5Cost / 5).toFixed(2)} to $${(last5Cost / 5).toFixed(2)} per message`;
 
       insights.push({
         id: 'context-growth',
         type: 'warning',
-        title: `The longer you chat, the more each message costs ($${first5Cost.toFixed(2)} grew to $${last5Cost.toFixed(2)}/msg)`,
-        description: `In ${growthData.length} of your conversations, the messages near the end cost ${avgGrowth}x more than the ones at the start. Why? Every time you send a message, Codex re-reads the entire conversation from the beginning. So message #5 is cheap, but message #80 is expensive because Codex is re-reading 79 previous messages plus all the code it wrote. Your longest conversation ("${worstSession.session.firstPrompt.substring(0, 50)}...") grew to $${last5Cost.toFixed(2)} per message by the end, compared to $${first5Cost.toFixed(2)} at the start.`,
+        title: `Long conversations used more tokens per message (${costGrowth})`,
+        description: `In ${growthData.length} of your conversations, messages near the end used ${avgGrowth} times as many tokens as those at the start, on average.`,
         action: 'Start a fresh conversation when you move to a new task. If you need context from before, paste a short summary in your first message. This gives Codex a clean slate instead of re-reading hundreds of old messages.',
       });
     }
@@ -845,12 +865,9 @@ function generateInsights(sessions, allPrompts, totals) {
       })[0];
       const outputQueries = (worst.queries || []).filter(q => (q.outputTokens || 0) > 0);
       const avgOutput = outputQueries.length > 0 ? Math.round(worst.outputTokens / outputQueries.length) : 0;
-      // Compute cost only from queries that actually have known pricing and output tokens
-      const pricedOutputCosts = outputQueries.map(q => calculateCost(q.model || worst.model, 0, 0, q.outputTokens || 0, 0)).filter(c => c > 0);
-      const estCostPerTurn = pricedOutputCosts.length > 0
-        ? pricedOutputCosts.reduce((a, b) => a + b, 0) / pricedOutputCosts.length
-        : null;
-      const costStr = estCostPerTurn !== null ? `~$${estCostPerTurn.toFixed(3)}` : 'unknown cost';
+      const outputCost = sumCosts(outputQueries.flatMap(q => q.usageByModel), usage =>
+        usage.outputTokens ? calculateCost(usage.model, 0, 0, usage.outputTokens, 0) : 0);
+      const costStr = outputCost === null ? 'unknown cost' : `~$${(outputCost / outputQueries.length).toFixed(3)}`;
       insights.push({
         id: 'output-optimization',
         type: 'warning',
@@ -866,7 +883,7 @@ function generateInsights(sessions, allPrompts, totals) {
   if (sessionsWithDuration.length > 0) {
     let topBurners = sessionsWithDuration.map(s => {
       const mins = parseFloat(s.duration);
-      return { session: s, burnRate: Math.round(s.totalTokens / mins), costRate: s.cost / mins };
+      return { session: s, burnRate: Math.round(s.totalTokens / mins), costRate: s.cost === null ? null : s.cost / mins };
     }).sort((a, b) => b.burnRate - a.burnRate);
     
     // Only show if the burn rate is actually somewhat high (>10k per minute)
@@ -874,11 +891,12 @@ function generateInsights(sessions, allPrompts, totals) {
 
     if (topBurners.length > 0) {
       const top = topBurners[0];
+      const cost = top.costRate === null ? 'cost unknown' : `~$${top.costRate.toFixed(2)}/min`;
       insights.push({
         id: 'token-burn-rate',
         type: 'warning',
-        title: `Fastest Token Burn: ${fmt(top.burnRate)} tokens/min (~$${top.costRate.toFixed(2)}/min)`,
-        description: `Your highest token burn rate was during the conversation "${top.session.firstPrompt.substring(0, 50)}...". Over roughly ${top.session.duration}, you consumed ${fmt(top.session.totalTokens)} tokens, which is ${fmt(top.burnRate)} tokens (or ~$${top.costRate.toFixed(2)}) per minute. High burn rates usually happen when you rapidly fire off messages in a conversation that already has a massive context history.`,
+        title: `Fastest token burn was ${fmt(top.burnRate)} tokens/min (${cost})`,
+        description: `The conversation "${top.session.firstPrompt.substring(0, 50)}..." used ${fmt(top.session.totalTokens)} tokens in roughly ${top.session.duration}.`,
         action: 'When you are iteratively debugging (sending rapid short messages back and forth), consider starting a fresh conversation with just the relevant context. This resets the "baggage" that gets re-read every time you hit enter.',
       });
     }
@@ -944,12 +962,14 @@ function generateInsights(sessions, allPrompts, totals) {
     
     if (lowROIPrompts.length > 5) {
       const wastedTokens = lowROIPrompts.reduce((sum, q) => sum + q.reasoningTokens, 0);
-      const wastedCost = lowROIPrompts.reduce((sum, q) => sum + calculateCost(q.model, 0, 0, 0, q.reasoningTokens), 0);
+      const wastedCost = sumCosts(lowROIPrompts.flatMap(q => q.usageByModel), usage =>
+        usage.reasoningTokens ? calculateCost(usage.model, 0, 0, 0, usage.reasoningTokens) : 0);
+      const cost = wastedCost === null ? 'cost unknown' : `$${wastedCost.toFixed(2)} estimated cost`;
       insights.push({
         id: 'reasoning-roi',
         type: 'warning',
-        title: `Low ROI on "High" Reasoning Effort (${fmt(wastedTokens)} tokens / wasted $${wastedCost.toFixed(2)})`,
-        description: `You have ${lowROIPrompts.length} recent prompts that were very short (under 20 words) but generated over 2,000 hidden reasoning tokens each. For example, asking "${lowROIPrompts[0].userPrompt.substring(0, 30)}..." burned massive reasoning tokens. While it only cost $${wastedCost.toFixed(2)} here, this habit will scale up to drain your wallet over hundreds of queries. High reasoning effort is charged as expensive output tokens.`,
+        title: `High reasoning effort on short prompts (${fmt(wastedTokens)} tokens, ${cost})`,
+        description: `You have ${lowROIPrompts.length} recent prompts under 20 words that generated over 2,000 reasoning tokens each.`,
         action: `Switch Codex to "Low" reasoning effort for quick formatting requests, simple questions, or small targeted edits. Only use "High" effort for complex architectural design or tough bug fixing.`,
       });
     }
@@ -959,13 +979,13 @@ function generateInsights(sessions, allPrompts, totals) {
   const massiveBaselines = sessions.filter(s => s.queries && s.queries.length > 0 && s.queries[0].inputTokens > 50000);
   if (massiveBaselines.length > 3) {
     const avgStart = Math.round(massiveBaselines.reduce((sum, s) => sum + s.queries[0].inputTokens, 0) / massiveBaselines.length);
-    const avgCost = massiveBaselines.reduce((sum, s) => sum + calculateCost(s.queries[0].model, s.queries[0].inputTokens, 0, 0, 0), 0) / massiveBaselines.length;
-    const totalWasted = avgCost * massiveBaselines.length;
+    const totalWasted = sumCosts(massiveBaselines, s => calculateInputCost(s.queries[0]));
+    const cost = totalWasted === null ? 'cost unknown' : `~$${totalWasted.toFixed(2)} estimated cost`;
     insights.push({
       id: 'tab-hoarder',
       type: 'warning',
-      title: `You might be a Tab Hoarder (Cost you ~$${totalWasted.toFixed(2)} across ${massiveBaselines.length} sessions)`,
-      description: `In ${massiveBaselines.length} recent conversations, your very first message sent over ${fmt(avgStart)} input tokens to Codex. This usually happens when you have dozens of unrelated files open in your IDE. Codex is forced to read all of them every time you ask a question. Charging ~$${avgCost.toFixed(2)} per session just to say hello quietly adds up ($${totalWasted.toFixed(2)} total here).`,
+      title: `High input on first messages (${cost})`,
+      description: `The first message averaged ${fmt(avgStart)} input tokens across ${massiveBaselines.length} conversations.`,
       action: `Close unused files and tabs before starting a new conversation. This dramatically reduces your base input token cost and speeds up Codex's response time by giving it less noise to sift through.`,
     });
   }
@@ -997,7 +1017,7 @@ function generateInsights(sessions, allPrompts, totals) {
         totalTimeTokens += s.totalTokens;
         if (hour >= 22 || hour < 4) { // 10 PM to 4 AM
           lateNightTokens += s.totalTokens;
-          lateNightCost += s.cost;
+          lateNightCost = addCosts(lateNightCost, s.cost);
         }
       }
     });
@@ -1005,11 +1025,12 @@ function generateInsights(sessions, allPrompts, totals) {
     if (totalTimeTokens > 0) {
       const nightPct = (lateNightTokens / totalTimeTokens) * 100;
       if (nightPct > 40) {
+        const cost = lateNightCost === null ? 'cost unknown' : `$${lateNightCost.toFixed(2)} estimated cost`;
         insights.push({
           id: 'night-owl',
           type: 'info',
-          title: `You are a Night Owl! (${nightPct.toFixed(0)}% late-night usage / $${lateNightCost.toFixed(2)})`,
-          description: `Most of your heavy lifting happens when the sun goes down. Exactly ${nightPct.toFixed(0)}% of your total Codex token usage (${fmt(lateNightTokens)} tokens, costing $${lateNightCost.toFixed(2)}) happens between 10:00 PM and 4:00 AM.`,
+          title: `Late-night usage was ${nightPct.toFixed(0)}% (${cost})`,
+          description: `Sessions starting between 10:00 PM and 4:00 AM used ${fmt(lateNightTokens)} tokens.`,
           action: `Late night coding sessions can lead to marathon context windows. Remember to start fresh conversations if you switch topics deep into the night to avoid dragging huge memory payloads.`,
         });
       }
@@ -1019,31 +1040,34 @@ function generateInsights(sessions, allPrompts, totals) {
   // 8. The "One-Word Reply" Trap
   const tinyPrompts = allQueries.filter(q => q.userPrompt && !q.userPrompt.includes('<image>') && wordCount(q.userPrompt) < 3 && q.inputTokens > 100000);
   if (tinyPrompts.length > 3) {
-    const wastedCost = tinyPrompts.reduce((sum, q) => sum + calculateCost(q.model, q.inputTokens, 0, 0, 0), 0);
+    const wastedCost = sumCosts(tinyPrompts, calculateInputCost);
+    const cost = wastedCost === null ? 'cost unknown' : `~$${wastedCost.toFixed(2)} estimated cost`;
     insights.push({
       id: 'one-word-reply',
       type: 'warning',
-      title: `The "One-Word Reply" Trap (wasted ~$${wastedCost.toFixed(2)})`,
+      title: `The "One-Word Reply" Trap (${cost})`,
       description: `In ${tinyPrompts.length} recent queries, you replied with less than 3 words (like "${tinyPrompts[0].userPrompt}"), which forced Codex to re-read a massive context history of over 100k tokens each time.`,
       action: `Try to batch your feedback into a single descriptive message instead of rapid-fire short replies.`,
     });
   }
 
   // 9. Model Downgrade Opportunity
-  const overpaidSessions = sessions.filter(s => s.model.includes('gpt-5.3-codex') && s.queryCount <= 2 && s.outputTokens < 300);
-  if (overpaidSessions.length > 5) {
-    let savings = 0;
-    overpaidSessions.forEach(s => {
-      const gpt53Cost = s.cost;
-      const gpt51Cost = s.queries.reduce((sum, q) => sum + calculateCost('gpt-5.1-codex-mini', q.inputTokens, q.cachedTokens, q.outputTokens, q.reasoningTokens), 0);
-      savings += (gpt53Cost - gpt51Cost);
-    });
+  const downgradeUsageBySession = sessions
+    .filter(s => s.queryCount <= 2 && s.outputTokens < 300)
+    .map(s => s.queries.flatMap(q => q.usageByModel)
+      .filter(usage => normalizeModelSlug(usage.model) === 'gpt-5.3-codex'))
+    .filter(usages => usages.length > 0);
+  if (downgradeUsageBySession.length > 5) {
+    const savings = downgradeUsageBySession.flat().reduce((sum, usage) => {
+      const miniCost = calculateCost('gpt-5.1-codex-mini', usage.inputTokens, usage.cachedTokens, usage.outputTokens, usage.reasoningTokens);
+      return sum + (usage.cost - miniCost);
+    }, 0);
     if (savings > 1) {
       insights.push({
         id: 'model-downgrade',
         type: 'info',
         title: `Model Downgrade Opportunity (save ~$${savings.toFixed(2)})`,
-        description: `We noticed ${overpaidSessions.length} very short sessions using the premium \`gpt-5.3-codex\` model where you only generated a few lines of output.`,
+        description: `We noticed ${downgradeUsageBySession.length} very short sessions using the premium \`gpt-5.3-codex\` model where you only generated a few lines of output.`,
         action: `For simple questions or quick formatting tasks, explicitly select \`gpt-5.1-codex-mini\`. It usually delivers similar performance at a lower cost.`,
       });
     }
@@ -1053,11 +1077,11 @@ function generateInsights(sessions, allPrompts, totals) {
   const heavyToolQueries = allQueries.filter(q => q.continuations > 10);
   if (heavyToolQueries.length > 0) {
     const worstToolQuery = heavyToolQueries.sort((a,b) => b.continuations - a.continuations)[0];
-    const toolCost = calculateCost(worstToolQuery.model, worstToolQuery.inputTokens, worstToolQuery.cachedTokens, worstToolQuery.outputTokens, worstToolQuery.reasoningTokens);
+    const cost = worstToolQuery.cost === null ? 'cost unknown' : `estimated ~$${worstToolQuery.cost.toFixed(2)}`;
     insights.push({
       id: 'tool-loop-warning',
       type: 'warning',
-      title: `Extended tool interactions detected (estimated ~$${toolCost.toFixed(2)})`,
+      title: `Extended tool interactions detected (${cost})`,
       description: `In a recent prompt ("${worstToolQuery.userPrompt.substring(0, 30)}..."), we estimated about ${worstToolQuery.continuations} continuation cycles before the response completed.`,
       action: `This can happen when requests are broad or workspace context is large. Try pointing the AI directly to relevant file paths and narrowing scope.`,
     });
@@ -1066,13 +1090,12 @@ function generateInsights(sessions, allPrompts, totals) {
   // 11. Micro-Tasking with Heavy Baggage
   const microSessions = sessions.filter(s => s.queryCount === 1 && s.queries[0].inputTokens > 50000 && parseFloat(s.duration) < 2);
   if (microSessions.length > 5) {
-    const microCostRaw = microSessions.reduce((sum, s) => sum + s.cost, 0);
-    const microCost = validateInsightCost('micro-tasking', microCostRaw);
+    const microCost = formatInsightCost('micro-tasking', sumCosts(microSessions), 'wasted ~$');
     if (microCost !== null) {
       insights.push({
         id: 'micro-tasking',
         type: 'warning',
-        title: `You are carrying heavy luggage for short trips (wasted ~$${microCost.toFixed(2)})`,
+        title: `You are carrying heavy luggage for short trips (${microCost})`,
         description: `You started ${microSessions.length} new conversations recently for a single quick question, but your IDE sent over massive background context payloads each time.`,
         action: `Close unused tabs before asking quick, one-off questions to drastically reduce your baseline token cost.`,
       });
@@ -1090,19 +1113,19 @@ function generateInsights(sessions, allPrompts, totals) {
         const day = dt.getDay(); // 0 is Sunday, 6 is Saturday
         if (day === 0 || day === 6) {
           weekendTokens += s.totalTokens;
-          weekendCost += s.cost;
+          weekendCost = addCosts(weekendCost, s.cost);
         }
       }
     });
     const weekendPct = (weekendTokens / totals.totalTokens) * 100;
     if (weekendPct > 30) {
-      const safeWeekendCost = validateInsightCost('weekend-warrior', weekendCost);
+      const safeWeekendCost = formatInsightCost('weekend-warrior', weekendCost);
       if (safeWeekendCost !== null) {
         insights.push({
           id: 'weekend-warrior',
           type: 'info',
-          title: `You’re a Weekend Warrior! (${weekendPct.toFixed(0)}% weekend usage / $${safeWeekendCost.toFixed(2)})`,
-          description: `Over ${weekendPct.toFixed(0)}% of your token spend ($${safeWeekendCost.toFixed(2)}) happened on Saturday or Sunday.`,
+          title: `You’re a Weekend Warrior! (${weekendPct.toFixed(0)}% weekend usage / ${safeWeekendCost})`,
+          description: `${weekendPct.toFixed(0)}% of your token usage (${safeWeekendCost}) happened on Saturday or Sunday.`,
           action: `Make sure to take breaks! Continuous coding without rest can lead to burnout and less efficient prompting.`,
         });
       }
@@ -1112,13 +1135,12 @@ function generateInsights(sessions, allPrompts, totals) {
   // 13. The "Abandoned Context" Waste
   const abandonedSessions = sessions.filter(s => s.queryCount === 1 && s.queries[0].inputTokens > 80000 && (!s.queries[0].outputTokens || s.queries[0].outputTokens < 50));
   if (abandonedSessions.length > 3) {
-    const abndnCostRaw = abandonedSessions.reduce((sum, s) => sum + s.cost, 0);
-    const abndnCost = validateInsightCost('abandoned-context', abndnCostRaw);
+    const abndnCost = formatInsightCost('abandoned-context', sumCosts(abandonedSessions), 'wasted ~$');
     if (abndnCost !== null) {
       insights.push({
         id: 'abandoned-context',
         type: 'warning',
-        title: `You loaded the entire codebase but never followed up (wasted ~$${abndnCost.toFixed(2)})`,
+        title: `You loaded the entire codebase but never followed up (${abndnCost})`,
         description: `You have ${abandonedSessions.length} recent sessions where you initialized a massive context window but abandoned the chat almost immediately after the first reply.`,
         action: `Be mindful of starting heavy sessions you don't intend to finish. It costs money just to initialize the context window!`,
       });

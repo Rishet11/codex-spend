@@ -102,8 +102,8 @@ const server = app.listen(port, '127.0.0.1', async () => {
         const tokensStr = formatK(s.totalTokens).padEnd(colTokens);
         
         let costStr;
-        if (s.cost === 0 && data.totals.hasUnknownPricing) {
-          costStr = " N/A".padStart(colCost);
+        if (s.cost === null) {
+          costStr = 'Unknown'.padStart(colCost);
         } else if (s.cost > 0 && s.cost < 0.01) {
           costStr = "< $0.01".padStart(colCost);
         } else {
@@ -126,9 +126,11 @@ const server = app.listen(port, '127.0.0.1', async () => {
       const cRsn = `\x1b[38;2;168;85;247m${rsnM}M rsn\x1b[0m`;
       const cOut = `\x1b[38;2;20;184;166m${outM}M out\x1b[0m`;
 
-      console.log(`Totals: ${(t.totalTokens / 1_000_000).toFixed(1)}M Tokens (${cIn} / ${cCache} / ${cRsn} / ${cOut}) | Cache Hit: ${((t.cacheHitRate || 0) * 100).toFixed(0)}% | ${isPlan ? 'API Eq. Value' : 'Est. Cost'}: $${(t.totalCost || 0).toFixed(2)}`);
+      const totalCost = t.totalCost === null ? 'Unknown' : `$${t.totalCost.toFixed(2)}`;
+      console.log(`Totals: ${(t.totalTokens / 1_000_000).toFixed(1)}M Tokens (${cIn} / ${cCache} / ${cRsn} / ${cOut}) | Cache Hit: ${((t.cacheHitRate || 0) * 100).toFixed(0)}% | ${isPlan ? 'API Eq. Value' : 'Est. Cost'}: ${totalCost}`);
       if (t.hasUnknownPricing) {
-        console.log('⚠️  WARNING: Some models have unknown pricing. Sessions using unknown models show $0.00.');
+        const names = t.unpricedModels.join(', ').replace(/[\x00-\x1f\x7f\x85\u2028\u2029]/g, ' ');
+        console.warn(`Pricing unavailable for ${names}.`);
       }
       console.log(headerSep);
 

@@ -912,9 +912,7 @@
   <div class="hero-section">
     <p class="hero-subtitle">See token usage, cost, and efficiency at a glance.</p>
   </div>
-  <div id="pricingWarning" class="privacy-notice animate" style="display:none; background: rgba(255,149,0,0.08); border-color: rgba(255,149,0,0.15); color: #C93400; margin-bottom: 30px;">
-    ⚠️ Some models have unknown pricing. Estimated costs may be lower than actual.
-  </div>
+  <div id="pricingWarning" role="status" class="privacy-notice animate" style="display:none; background: rgba(255,149,0,0.08); border-color: rgba(255,149,0,0.15); color: #C93400; margin-bottom: 30px;"></div>
   <div id="totalsScope" class="date-range" style="display:inline-flex; margin-bottom: 16px;">Total (All Time)</div>
   <!-- Stats -->
   <div class="stats-row" id="statsRow"></div>
@@ -1149,6 +1147,7 @@ function fmt(n) {
   return n.toLocaleString();
 }
 function fmtFull(n) { return n.toLocaleString(); }
+function formatCost(cost) { return cost === null ? 'Unknown' : '$' + cost.toFixed(2); }
 function modelClass(m) {
   const norm = m.toLowerCase();
   if (norm.includes('5.3')) return 'model-codex-5-3';
@@ -1250,14 +1249,10 @@ function render() {
     if (heroSubtitle) heroSubtitle.textContent = 'See token usage, API value, and efficiency at a glance.';
   }
   
-  if (DATA.totals && DATA.totals.hasUnknownPricing) {
-    document.getElementById('pricingWarning').style.display = 'flex';
-    if (DATA.isPlan) {
-        document.getElementById('pricingWarning').innerHTML = '⚠️ Some models have unknown pricing. Estimated API values may be lower than actual.';
-    }
-  } else {
-    document.getElementById('pricingWarning').style.display = 'none';
-  }
+  const pricingWarning = document.getElementById('pricingWarning');
+  const unpricedModels = DATA.totals.unpricedModels;
+  pricingWarning.textContent = unpricedModels.length ? `Pricing unavailable for ${unpricedModels.join(', ')}.` : '';
+  pricingWarning.style.display = unpricedModels.length ? 'flex' : 'none';
   
   renderStats();
   renderPlanUsage();
@@ -1315,7 +1310,7 @@ function renderStats() {
   let cards = [
     { label: 'Total Usage', value: fmt(t.totalTokens || 0), sub: `${fmt(uncachedInput)} in · ${fmt(cacheTotal)} cache · ${fmt(reasoning)} rsn · ${fmt(t.totalOutputTokens || 0)} out`,
       tip: '<div style="margin-bottom:6px">The absolute total volume of tokens processed.</div><div style="font-size:12px;opacity:0.7"><b>Math:</b> Uncached Input + Cached Input + Reasoning + Output.</div>' },
-    { label: DATA.isPlan ? 'API Value' : 'Est. Cost', value: '$' + (t.totalCost || 0).toFixed(2), sub: `Based on API Codex prices`,
+    { label: DATA.isPlan ? 'API Value' : 'Est. Cost', value: formatCost(t.totalCost), sub: `Based on API Codex prices`,
       tip: DATA.isPlan ? '<div style="margin-bottom:6px">The estimated dollar value of your local usage if you paid per API token.</div><div style="font-size:12px;opacity:0.7"><b>Math:</b> Calculated per message by multiplying tokens by their specific model pricing tier.</div>' : '<div style="margin-bottom:6px">The estimated dollar cost of your local usage.</div><div style="font-size:12px;opacity:0.7"><b>Math:</b> Calculated per message by multiplying tokens by their specific model pricing tier.</div>' },
     { label: 'Conversations', value: fmtFull(t.totalSessions), sub: `~${fmt(t.avgTokensPerSession)} tokens avg`,
       tip: '<div style="margin-bottom:6px">A continuous thread with Codex.</div><div style="font-size:12px;opacity:0.7"><b>Context:</b> The high average size proves how much files and history your IDE bundles as the conversation builds up.</div>' },
@@ -1325,9 +1320,9 @@ function renderStats() {
       tip: '<div style="margin-bottom:6px">Invisible "thought process" tokens.</div><div style="font-size:12px;opacity:0.7"><b>Context:</b> Models process complex logic before answering. These hidden tokens cost the exact same as Written output.</div>' },
     { label: 'Cache Hit Rate', value: `${((t.cacheHitRate || 0) * 100).toFixed(0)}%`, sub: `${fmt(t.totalCacheReadTokens || 0)} tokens cached`,
       tip: '<div style="margin-bottom:6px">The percentage of input that was discounted.</div><div style="font-size:12px;opacity:0.7"><b>Context:</b> A hit rate above 80% means most of your payload is identical to the previous message, granting massive savings.</div>' },
-    { label: 'Cache Savings', value: '$' + (t.cacheSavings || 0).toFixed(2), sub: `API-equivalent savings`,
+    { label: 'Cache Savings', value: formatCost(t.cacheSavings), sub: `API-equivalent savings`,
       tip: '<div style="margin-bottom:6px">Money saved by Prompt Caching.</div><div style="font-size:12px;opacity:0.7"><b>Math:</b> Cached Tokens × (Full Input Price - Discounted Cache Price). Without this, your bill would be much higher!</div>' },
-    { label: 'Projected Monthly', value: '$' + (t.projectedMonthlyCost || 0).toFixed(2), sub: `This month: $${(t.costThisMonth || 0).toFixed(2)}`,
+    { label: 'Projected Monthly', value: formatCost(t.projectedMonthlyCost), sub: `This month: ${formatCost(t.costThisMonth)}`,
       tip: '<div style="margin-bottom:6px">Estimated standard 30-day pacing.</div><div style="font-size:12px;opacity:0.7"><b>Math:</b> (Cost This Month ÷ Current Active Day) × Total Days in Month.</div>' },
     { label: 'Week-over-week', value: (t.weekOverWeek || 'N/A'), sub: `Cost vs previous 7 days`,
       tip: '<div style="margin-bottom:6px">Trajectory of your token spending.</div><div style="font-size:12px;opacity:0.7"><b>Math:</b> ((Last 7 Days Cost - Prev 7 Days Cost) ÷ Prev 7 Days) × 100.</div>' },
@@ -1587,7 +1582,7 @@ function renderProjectBreakdown() {
 }
 function renderPromptRows(prompts, targetId, rankingLabel) {
   if (!prompts.length) {
-    document.getElementById(targetId).innerHTML = '';
+    document.getElementById(targetId).textContent = rankingLabel === 'cost' && DATA.totals.hasUnknownPricing ? 'No prompts with known pricing.' : '';
     return;
   }
   const maxTokens = prompts[0].totalTokens;
@@ -1614,7 +1609,7 @@ function renderPromptRows(prompts, targetId, rankingLabel) {
         </div>
       </div>
       <div class="prompt-tokens">
-        <div style="font-family:var(--mono);font-size:14px;font-weight:600;color:var(--accent)">${rankingLabel === 'cost' ? '$' + (p.cost || 0).toFixed(2) : fmt(total)}</div>
+        <div style="font-family:var(--mono);font-size:14px;font-weight:600;color:var(--accent)">${rankingLabel === 'cost' ? formatCost(p.cost) : fmt(total)}</div>
         <div class="sub">${rankingLabel === 'cost' ? fmt(total) + ' tokens total' : fmt(freshIn) + ' in / ' + fmt(cached) + ' cached / ' + fmt(reasoning) + ' rsn / ' + fmt(output) + ' out'}</div>
       </div>
     </div>`;
@@ -1736,7 +1731,7 @@ function getGroupedQueries(session) {
         cacheReadTokens: q.cachedTokens || 0,
         reasoningTokens: q.reasoningTokens || 0,
         totalTokens: q.totalTokens,
-        cost: q.cost || 0,
+        cost: q.cost,
         continuations: 0,
         orderIndex: orderCounter++,
       };
@@ -1746,7 +1741,7 @@ function getGroupedQueries(session) {
       current.cacheReadTokens += (q.cachedTokens || 0);
       current.reasoningTokens += (q.reasoningTokens || 0);
       current.totalTokens += q.totalTokens;
-      current.cost += (q.cost || 0);
+      current.cost = current.cost === null || q.cost === null ? null : current.cost + q.cost;
       current.continuations++;
     }
   }
