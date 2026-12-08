@@ -32,9 +32,13 @@ const DEFAULT_CONTEXT_LIMITS = {
 
 let cachedContextLimits = null;
 
+function normalizeModelSlug(model) {
+  return model.toLowerCase().replace(/^openai\//, '').replace(/-\d{4}-\d{2}-\d{2}$/, '');
+}
+
 function getPricing(model) {
   if (!model) return UNKNOWN_PRICING;
-  const slug = model.toLowerCase().replace(/^openai\//, '').replace(/-\d{4}-\d{2}-\d{2}$/, '');
+  const slug = normalizeModelSlug(model);
   return Object.hasOwn(MODEL_PRICING, slug) ? MODEL_PRICING[slug] : UNKNOWN_PRICING;
 }
 
@@ -557,7 +561,7 @@ async function parseAllSessions(options = {}) {
                 cost: q.cost,
                 date: date,
                 sessionId: t.id,
-                model: q.model || model,
+                model: q.usageByModel.length > 1 ? 'Mixed models' : q.model || model,
             });
         }
     }
@@ -1048,20 +1052,22 @@ function generateInsights(sessions, allPrompts, totals) {
   }
 
   // 9. Model Downgrade Opportunity
-  const overpaidSessions = sessions.filter(s => s.cost !== null && s.model.includes('gpt-5.3-codex') && s.queryCount <= 2 && s.outputTokens < 300);
-  if (overpaidSessions.length > 5) {
-    let savings = 0;
-    overpaidSessions.forEach(s => {
-      const gpt53Cost = s.cost;
-      const gpt51Cost = s.queries.reduce((sum, q) => sum + calculateCost('gpt-5.1-codex-mini', q.inputTokens, q.cachedTokens, q.outputTokens, q.reasoningTokens), 0);
-      savings += (gpt53Cost - gpt51Cost);
-    });
+  const downgradeUsageBySession = sessions
+    .filter(s => s.queryCount <= 2 && s.outputTokens < 300)
+    .map(s => s.queries.flatMap(q => q.usageByModel)
+      .filter(usage => normalizeModelSlug(usage.model) === 'gpt-5.3-codex'))
+    .filter(usages => usages.length > 0);
+  if (downgradeUsageBySession.length > 5) {
+    const savings = downgradeUsageBySession.flat().reduce((sum, usage) => {
+      const miniCost = calculateCost('gpt-5.1-codex-mini', usage.inputTokens, usage.cachedTokens, usage.outputTokens, usage.reasoningTokens);
+      return sum + (usage.cost - miniCost);
+    }, 0);
     if (savings > 1) {
       insights.push({
         id: 'model-downgrade',
         type: 'info',
         title: `Model Downgrade Opportunity (save ~$${savings.toFixed(2)})`,
-        description: `We noticed ${overpaidSessions.length} very short sessions using the premium \`gpt-5.3-codex\` model where you only generated a few lines of output.`,
+        description: `We noticed ${downgradeUsageBySession.length} very short sessions using the premium \`gpt-5.3-codex\` model where you only generated a few lines of output.`,
         action: `For simple questions or quick formatting tasks, explicitly select \`gpt-5.1-codex-mini\`. It usually delivers similar performance at a lower cost.`,
       });
     }

@@ -133,6 +133,22 @@ test('parseAllSessions prices each model used within a prompt', async t => {
   }
 });
 
+test('cost leaderboard labels prompts with multiple contributing models', async t => {
+  const { sessionsDir, options } = setupRollouts(t);
+  writeRollout(sessionsDir, 'leaderboard-models', [
+    turnContext('gpt-5.5'), userMessage('Mixed prompt.'), tokenCount(100_000),
+    turnContext('gpt-5.3-codex'), tokenCount(100_010),
+    userMessage('Single-model prompt.'), tokenCount(100_020),
+    turnContext('gpt-5.5'), tokenCount(100_020),
+  ]);
+
+  const { topPromptsByCost } = await parseAllSessions(options);
+  assert.deepEqual(topPromptsByCost.map(p => [p.model, p.cost]), [
+    ['Mixed models', 0.5000175],
+    ['gpt-5.3-codex', 0.0000175],
+  ]);
+});
+
 test('output and reasoning insights price the models that generated those tokens', async t => {
   const { sessionsDir, options } = setupRollouts(t);
   const highEffort = turnContext('gpt-5.5');
@@ -148,6 +164,28 @@ test('output and reasoning insights price the models that generated those tokens
   const { insights } = await parseAllSessions(options);
   assert.match(insights.find(insight => insight.id === 'output-optimization')?.title || '', /~\$0\.120 per reply/);
   assert.match(insights.find(insight => insight.id === 'reasoning-roi')?.title || '', /\$0\.54 estimated cost/);
+});
+
+test('model downgrade savings count only GPT-5.3 Codex usage', async t => {
+  const { sessionsDir, options } = setupRollouts(t);
+  for (let i = 0; i < 6; i++) {
+    writeRollout(sessionsDir, `downgrade-${i}`, [
+      turnContext('gpt-5.5'), userMessage('Quick check.'), tokenCount(100_000),
+      turnContext('gpt-5.3-codex'), tokenCount(100_010),
+    ]);
+  }
+
+  const downgrade = data => data.insights.find(insight => insight.id === 'model-downgrade');
+  assert.equal(downgrade(await parseAllSessions(options)), undefined);
+
+  for (let i = 0; i < 6; i++) {
+    writeRollout(sessionsDir, `downgrade-${i}`, [
+      turnContext('openai/gpt-5.3-codex-2026-08-01'), userMessage('Quick check.'), tokenCount(200_000, 100, 50_000, 40),
+      turnContext(i === 0 ? 'future-model' : 'gpt-5.5'), tokenCount(300_000, 100, 50_000, 40),
+    ]);
+  }
+
+  assert.equal(downgrade(await parseAllSessions(options))?.title, 'Model Downgrade Opportunity (save ~$1.40)');
 });
 
 test('first-message and short-reply insights use the cached input rate', async t => {
